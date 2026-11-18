@@ -1,4 +1,8 @@
-"""Fault/recovery report processing with per-service monotonic sequence numbers."""
+"""Fault/recovery report processing with per-service monotonic sequence numbers.
+
+Sequence numbers are scoped to ``(environment, service)``: the same service
+name and the same ``seq`` in two environments are unrelated rows.
+"""
 from __future__ import annotations
 
 from .database import write_tx
@@ -9,23 +13,25 @@ from .schemas import ReportPayload
 _STATUS_MAP = {"fault": "down", "recover": "up"}
 
 
-def submit_report(payload: ReportPayload) -> dict:
-    """Process one fault/recovery report.
+def submit_report(environment_id: str, payload: ReportPayload) -> dict:
+    """Process one fault/recovery report for one environment.
 
-    Sequence semantics (per service, strictly increasing positive integers):
+    Sequence semantics (per environment and service, strictly increasing
+    positive integers):
 
     * ``seq > last_seq``           -> apply the new state.
     * ``seq == last_seq``, same    -> idempotent retry, no state change.
     * ``seq == last_seq``, differ  -> 409 conflict, no state change.
     * ``seq <  last_seq``          -> stale/late report, 409, never rolls back.
 
-    The service must exist in the currently committed graph.
+    The service must exist in that environment's committed graph.
     """
     wanted = _STATUS_MAP[payload.status]
 
     with write_tx() as conn:
         exists = conn.execute(
-            "SELECT 1 FROM nodes WHERE service = ?", (payload.service,)
+            "SELECT 1 FROM nodes WHERE environment_id = ? AND service = ?",
+            (environment_id, payload.service),
         ).fetchone()
         if exists is None:
             raise UnknownService(
@@ -33,8 +39,9 @@ def submit_report(payload: ReportPayload) -> dict:
             )
 
         row = conn.execute(
-            "SELECT status, last_seq FROM service_state WHERE service = ?",
-            (payload.service,),
+            "SELECT status, last_seq FROM service_state "
+            "WHERE environment_id = ? AND service = ?",
+            (environment_id, payload.service),
         ).fetchone()
 
         if row is not None and payload.seq < row["last_seq"]:
@@ -55,19 +62,20 @@ def submit_report(payload: ReportPayload) -> dict:
             current_status = row["status"]
         else:
             conn.execute(
-                "INSERT INTO service_state (service, status, last_seq) "
-                "VALUES (?, ?, ?) "
-                "ON CONFLICT(service) DO UPDATE SET status = excluded.status, "
-                "last_seq = excluded.last_seq",
-                (payload.service, wanted, payload.seq),
+                "INSERT INTO service_state "
+                "(environment_id, service, status, last_seq) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(environment_id, service) DO UPDATE SET "
+                "status = excluded.status, last_seq = excluded.last_seq",
+                (environment_id, payload.service, wanted, payload.seq),
             )
             applied = True
             duplicate = False
             current_status = wanted
 
         conn.execute(
-            "INSERT INTO events (service, seq, status, applied) VALUES (?, ?, ?, ?)",
-            (payload.service, payload.seq, wanted, int(applied)),
+            "INSERT INTO events "
+            "(environment_id, service, seq, status, applied) VALUES (?, ?, ?, ?, ?)",
+            (environment_id, payload.service, payload.seq, wanted, int(applied)),
         )
 
     return {

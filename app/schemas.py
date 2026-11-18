@@ -49,6 +49,8 @@ class SuppressedFault(BaseModel):
 
 
 class AlertsResponse(BaseModel):
+    environment_id: str
+    environment_name: str
     graph_revision: int
     graph_version: Optional[str]
     services: list[str]
@@ -60,6 +62,8 @@ class AlertsResponse(BaseModel):
 
 
 class GraphResponse(BaseModel):
+    environment_id: str
+    environment_name: str
     revision: int
     version: Optional[str]
     committed_at: Optional[str]
@@ -67,6 +71,7 @@ class GraphResponse(BaseModel):
 
 
 class ReportResponse(BaseModel):
+    environment_id: str
     applied: bool
     duplicate: bool
     service: str
@@ -77,9 +82,44 @@ class ReportResponse(BaseModel):
 
 
 class ReplaceResponse(BaseModel):
+    environment_id: str
     accepted: bool
     revision: int
     version: Optional[str]
     service_count: int
     edge_count: int
     preserved_state: list[str]
+
+
+class EnvironmentCreate(BaseModel):
+    name: str = Field(
+        ...,
+        min_length=1,
+        max_length=128,
+        description="Human-readable unique environment name",
+    )
+
+
+class EnvironmentCreated(BaseModel):
+    id: str
+    name: str
+    created_at: str
+    token: str = Field(
+        ...,
+        description=(
+            "Access token, returned exactly once. Send it as the "
+            "X-Environment-Token header on every subsequent request."
+        ),
+    )
+
+
+class EnvironmentInfo(BaseModel):
+    id: str
+    name: str
+    is_default: bool
+
+
+class ResetResponse(BaseModel):
+    reset: bool
+    environment_id: str
+    environment_name: str

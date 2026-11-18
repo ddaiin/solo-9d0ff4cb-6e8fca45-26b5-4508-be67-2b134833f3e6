@@ -37,13 +37,19 @@ def check(name: str, cond: bool, detail: str = "") -> None:
         print(f"  FAIL  {name} {detail}")
 
 
-def request(method: str, path: str, body: dict | None = None):
+def request(method: str, path: str, body: dict | None = None,
+            token: str | None = None, auth: str | None = None):
     data = json.dumps(body).encode() if body is not None else None
+    headers = {"Content-Type": "application/json"}
+    if token is not None:
+        headers["X-Environment-Token"] = token
+    if auth is not None:
+        headers["Authorization"] = auth
     req = urllib.request.Request(
         BASE_URL + path,
         data=data,
         method=method,
-        headers={"Content-Type": "application/json"},
+        headers=headers,
     )
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
@@ -52,9 +58,18 @@ def request(method: str, path: str, body: dict | None = None):
         return exc.code, json.loads(exc.read().decode() or "{}")
 
 
-def reset() -> None:
-    status, _ = request("POST", "/admin/reset")
+def reset(token: str | None = None) -> None:
+    status, _ = request("POST", "/admin/reset", token=token)
     assert status == 200, status
+
+
+def create_env(name: str):
+    # Environment names are globally unique; suffix keeps repeated self-test
+    # runs against the same database working.
+    return request("POST", "/environments", {"name": f"{name}-{os.getpid()}-{RUN_ID}"})
+
+
+RUN_ID = os.urandom(4).hex()
 
 
 # ---------------------------------------------------------------------------
@@ -454,6 +469,201 @@ def test_concurrency() -> None:
     )
 
 
+def test_environment_isolation() -> None:
+    print("[T6] environment isolation, credentials, default fallback")
+    reset()
+    reset_default_probe = request("POST", "/admin/reset")
+    check("unauthenticated reset still targets default", reset_default_probe[0] == 200,
+          str(reset_default_probe))
+
+    status, alpha = create_env("alpha")
+    check("environment creation returns token once",
+          status == 201 and alpha.get("token", "").startswith("env_"), str(alpha))
+    status, beta = create_env("beta")
+    check("second environment creation", status == 201, str(beta))
+    status, dup = create_env("alpha")
+    check("duplicate environment name -> 409", status == 409, str(dup))
+    ta, tb = alpha["token"], beta["token"]
+
+    status, me = request("GET", "/environments/me", token=ta)
+    check("token resolves to its own environment",
+          status == 200 and me["name"].startswith("alpha-") and me["is_default"] is False,
+          str(me))
+    check("token is not echoed by any read endpoint", "token" not in me, str(me))
+
+    # Same-named services in two environments.
+    for token, tag in ((ta, "a"), (tb, "b")):
+        status, body = request("POST", "/graph", GRAPH_V1, token=token)
+        check(f"graph accepted in env {tag}", status == 200 and body["revision"] == 1,
+              str(body))
+    status, body = request("POST", "/reports",
+                           {"service": "D", "seq": 1, "status": "fault"}, token=ta)
+    check("fault in alpha applied", status == 200 and body["applied"], str(body))
+    status, body = request("POST", "/reports",
+                           {"service": "D", "seq": 1, "status": "recover"}, token=tb)
+    check("different content at same seq in beta is independent",
+          status == 200 and body["applied"], str(body))
+    # Replaying alpha's seq 1 fault in beta must not affect, and vice versa.
+    status, body = request("POST", "/reports",
+                           {"service": "D", "seq": 1, "status": "recover"}, token=ta)
+    check("same seq different content within alpha still conflicts", status == 409,
+          str(body))
+
+    _, alerts_a = request("GET", "/alerts", token=ta)
+    _, alerts_b = request("GET", "/alerts", token=tb)
+    check("alpha sees D down", alerts_a["down_services"] == ["D"], str(alerts_a))
+    check("beta sees D up (its own seq 1 recover)", alerts_b["down_services"] == [],
+          str(alerts_b))
+    check("responses carry the environment identity",
+          alerts_a["environment_name"] == me["name"]
+          and alerts_b["environment_name"].startswith("beta-")
+          and alerts_a["environment_name"] != alerts_b["environment_name"],
+          str((alerts_a["environment_name"], alerts_b["environment_name"])))
+
+    # Wrong credentials can neither read nor write; nothing falls back.
+    status, body = request("GET", "/alerts", token="env_does_not_exist")
+    check("unknown token read -> 401", status == 401, str(body))
+    status, body = request("POST", "/graph", GRAPH_V1, token="env_does_not_exist")
+    check("unknown token write -> 401", status == 401, str(body))
+    status, body = request("POST", "/reports",
+                           {"service": "D", "seq": 99, "status": "fault"},
+                           token="env_does_not_exist")
+    check("unknown token report -> 401", status == 401, str(body))
+    status, body = request("GET", "/alerts", auth="Bearer env_does_not_exist")
+    check("unknown bearer -> 401", status == 401, str(body))
+    status, body = request("GET", "/alerts", auth="Basic abc")
+    check("malformed authorization -> 401 (not default fallback)", status == 401,
+          str(body))
+    status, body = request("GET", "/alerts", token="")
+    check("blank token header -> 401 (not default fallback)", status == 401,
+          str(body))
+    status, body = request("GET", "/alerts", token="   ")
+    check("whitespace token header -> 401 (not default fallback)", status == 401,
+          str(body))
+    _, after = request("GET", "/alerts", token=ta)
+    check("rejected credentials left alpha untouched", after == alerts_a, str(after))
+
+    # Bearer header is an accepted alias for the same token.
+    status, body = request("GET", "/graph", auth=f"Bearer {ta}")
+    check("bearer token reads alpha graph", status == 200 and body["version"] == "v1",
+          str(body))
+
+    # Reset only clears its own environment and keeps the token valid.
+    status, body = request("POST", "/admin/reset", token=ta)
+    check("reset reports its environment",
+          status == 200 and body["environment_name"] == me["name"], str(body))
+    status, _ = request("GET", "/alerts", token=ta)
+    check("alpha is empty after its reset", status == 409)
+    status, body = request("GET", "/alerts", token=tb)
+    check("beta survives alpha's reset", status == 200 and body["services"] == ["A", "B", "C", "D", "X", "Y"],
+          str(body))
+    status, body = request("POST", "/graph", GRAPH_V1, token=ta)
+    check("alpha token still valid after reset", status == 200, str(body))
+
+    # Default environment remains reachable without any credential.
+    status, body = request("POST", "/graph", GRAPH_V1)
+    check("unauthenticated write still uses default", status == 200
+          and body["environment_id"] == "default", str(body))
+    status, body = request("GET", "/alerts")
+    check("unauthenticated read still uses default", status == 200
+          and body["environment_name"] == "default", str(body))
+    # Default environment and tokens are separate namespaces.
+    status, body = request("GET", "/alerts", token=ta)
+    check("alpha still empty after default write", status == 200
+          and body["services"] == ["A", "B", "C", "D", "X", "Y"]
+          and body["down_services"] == [], str(body))
+
+
+def test_environment_concurrency() -> None:
+    print("[T7] cross-environment concurrency: same names, independent snapshots")
+    reset()
+    _, alpha = create_env("conc-alpha")
+    _, beta = create_env("conc-beta")
+    ta, tb = alpha["token"], beta["token"]
+
+    graph_a = {
+        "version": "alpha-g",
+        "services": [
+            {"name": "A", "dependencies": ["B"]},
+            {"name": "B", "dependencies": []},
+        ],
+    }
+    graph_b = {
+        "version": "beta-g",
+        "services": [
+            {"name": "A", "dependencies": []},
+            {"name": "B", "dependencies": ["A"]},
+            {"name": "C", "dependencies": ["B"]},
+        ],
+    }
+    request("POST", "/graph", graph_a, token=ta)
+    request("POST", "/graph", graph_b, token=tb)
+
+    def work(token: str, seq: int):
+        out = []
+        out.append(request("POST", "/reports",
+                           {"service": "A", "seq": seq, "status": "fault"}, token=token))
+        out.append(request("GET", "/alerts", token=token))
+        out.append(request("POST", "/graph", graph_a if token == ta else graph_b,
+                           token=token))
+        out.append(request("GET", "/alerts", token=token))
+        return out
+
+    with ThreadPoolExecutor(max_workers=12) as pool:
+        futs = []
+        for i in range(6):
+            futs.append(pool.submit(work, ta, 10 + i))
+            futs.append(pool.submit(work, tb, 10 + i))
+        results = [f.result() for f in futs]
+
+    consistent = True
+    detail = ""
+    stale_ok = True
+    for batch in results:
+        for status, body in batch:
+            # Reports racing within one environment may legitimately lose as
+            # stale (409); graph/accepted/report/read calls must otherwise pass.
+            if status == 409 and "stale report" in body.get("detail", ""):
+                continue
+            if status != 200:
+                consistent = False
+                detail = f"unexpected status {status}: {body}"
+                break
+        for status, body in batch:
+            if "environment_name" not in body:
+                continue
+            nodes = set(body["services"])
+            classified = (set(body["down_services"])
+                          | set(body["unreported_services"])
+                          | set(body["healthy_services"]))
+            action = {f["service"] for f in body["actionable_faults"]}
+            supp = {f["service"] for f in body["suppressed_faults"]}
+            is_alpha = body["environment_name"].startswith("conc-alpha-")
+            expected_version = "alpha-g" if is_alpha else "beta-g"
+            if is_alpha:
+                expected_nodes = {"A", "B"}
+            else:
+                expected_nodes = {"A", "B", "C"}
+            if (classified != nodes or action | supp != set(body["down_services"])
+                    or action & supp or nodes != expected_nodes
+                    or body["graph_version"] != expected_version):
+                consistent = False
+                detail = f"inconsistent snapshot: {body}"
+        if not consistent:
+            break
+    check("each read is a consistent snapshot of its own environment", consistent, detail)
+
+    # No environment ever sees the other's graph revision lineage or nodes.
+    _, ga = request("GET", "/graph", token=ta)
+    _, gb = request("GET", "/graph", token=tb)
+    check("alpha graph has only alpha nodes",
+          {s["name"] for s in ga["services"]} == {"A", "B"}, str(ga))
+    check("beta graph has only beta nodes",
+          {s["name"] for s in gb["services"]} == {"A", "B", "C"}, str(gb))
+    check("revisions are per environment, both advanced independently",
+          ga["revision"] > 1 and gb["revision"] > 1, str((ga["revision"], gb["revision"])))
+
+
 def main() -> int:
     print(f"Self-test against {BASE_URL}\n")
     try:
@@ -467,6 +677,8 @@ def main() -> int:
     test_suppression()
     test_graph_replace_preserves_state()
     test_concurrency()
+    test_environment_isolation()
+    test_environment_concurrency()
 
     print(f"\n{'-' * 60}\nPASS={PASS} FAIL={FAIL}")
     if FAIL:

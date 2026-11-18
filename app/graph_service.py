@@ -1,4 +1,10 @@
-"""Dependency-graph validation, replacement and fault classification."""
+"""Dependency-graph validation, replacement and fault classification.
+
+Every function operates on exactly one environment.  The environment id is
+part of every primary key and every query, which is what makes same-named
+services and overlapping report sequence numbers in different environments
+completely independent.
+"""
 from __future__ import annotations
 
 import sqlite3
@@ -91,48 +97,56 @@ def _ensure_acyclic(nodes: list[str], upstream: dict[str, list[str]]) -> None:
 # ---------------------------------------------------------------------------
 
 
-def replace_graph(payload: GraphPayload) -> dict:
-    """Atomically replace the whole graph.
+def replace_graph(environment_id: str, payload: GraphPayload) -> dict:
+    """Atomically replace one environment's whole graph.
 
-    Service-state rows (up/down + last seq) are keyed by service name and live
-    outside the graph tables, so states of same-named services survive a
-    replacement.  The swap of nodes/edges/meta happens in one write
-    transaction and is therefore all-or-nothing.
+    Service-state rows (up/down + last seq) are keyed by
+    ``(environment_id, service)`` and live outside the graph tables, so states
+    of same-named services survive a replacement *within their environment*.
+    The swap of nodes/edges/meta happens in one write transaction and is
+    therefore all-or-nothing.
     """
     nodes, upstream = validate_graph(payload)
 
     with write_tx() as conn:
-        row = conn.execute("SELECT revision FROM graph_meta WHERE id = 1").fetchone()
+        row = conn.execute(
+            "SELECT revision FROM graph_meta WHERE environment_id = ?",
+            (environment_id,),
+        ).fetchone()
         new_revision = (row["revision"] + 1) if row else 1
 
-        conn.execute("DELETE FROM edges")
-        conn.execute("DELETE FROM nodes")
+        conn.execute("DELETE FROM edges WHERE environment_id = ?", (environment_id,))
+        conn.execute("DELETE FROM nodes WHERE environment_id = ?", (environment_id,))
         conn.executemany(
-            "INSERT INTO nodes (service, revision) VALUES (?, ?)",
-            [(n, new_revision) for n in nodes],
+            "INSERT INTO nodes (environment_id, service, revision) "
+            "VALUES (?, ?, ?)",
+            [(environment_id, n, new_revision) for n in nodes],
         )
         edge_rows = [
-            (new_revision, up, downstream)
+            (environment_id, new_revision, up, downstream)
             for downstream, deps in upstream.items()
             for up in deps
         ]
         conn.executemany(
-            "INSERT INTO edges (revision, upstream, downstream) VALUES (?, ?, ?)",
+            "INSERT INTO edges "
+            "(environment_id, revision, upstream, downstream) VALUES (?, ?, ?, ?)",
             edge_rows,
         )
         conn.execute(
-            "INSERT INTO graph_meta (id, revision, version) VALUES (1, ?, ?) "
-            "ON CONFLICT(id) DO UPDATE SET revision = excluded.revision, "
-            "version = excluded.version, "
+            "INSERT INTO graph_meta "
+            "(environment_id, revision, version) VALUES (?, ?, ?) "
+            "ON CONFLICT(environment_id) DO UPDATE SET "
+            "revision = excluded.revision, version = excluded.version, "
             "committed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')",
-            (new_revision, payload.version),
+            (environment_id, new_revision, payload.version),
         )
         preserved = [
             r["service"]
             for r in conn.execute(
-                "SELECT service FROM service_state WHERE service IN (%s) ORDER BY service"
+                "SELECT service FROM service_state "
+                "WHERE environment_id = ? AND service IN (%s) ORDER BY service"
                 % ",".join("?" * len(nodes)),
-                nodes,
+                [environment_id, *nodes],
             )
         ]
     return {
@@ -150,32 +164,49 @@ def replace_graph(payload: GraphPayload) -> dict:
 # ---------------------------------------------------------------------------
 
 
-def _load_graph(conn: sqlite3.Connection) -> tuple[int, str | None, dict[str, list[str]]]:
-    meta = conn.execute("SELECT revision, version FROM graph_meta WHERE id = 1").fetchone()
+def _load_graph(
+    conn: sqlite3.Connection, environment_id: str
+) -> tuple[int, str | None, dict[str, list[str]]]:
+    meta = conn.execute(
+        "SELECT revision, version, committed_at FROM graph_meta "
+        "WHERE environment_id = ?",
+        (environment_id,),
+    ).fetchone()
     if meta is None:
-        raise NoGraph("no dependency graph has been committed yet")
+        raise NoGraph(
+            "no dependency graph has been committed yet in this environment"
+        )
     upstream: dict[str, list[str]] = {
-        r["service"]: [] for r in conn.execute("SELECT service FROM nodes")
+        r["service"]: []
+        for r in conn.execute(
+            "SELECT service FROM nodes WHERE environment_id = ?",
+            (environment_id,),
+        )
     }
     for r in conn.execute(
         "SELECT edges.upstream AS upstream, edges.downstream AS downstream "
-        "FROM edges ORDER BY edges.upstream, edges.downstream"
+        "FROM edges WHERE edges.environment_id = ? "
+        "ORDER BY edges.upstream, edges.downstream",
+        (environment_id,),
     ):
         upstream[r["downstream"]].append(r["upstream"])
     return meta["revision"], meta["version"], upstream
 
 
-def get_graph() -> GraphResponse:
+def get_graph(environment_id: str, environment_name: str) -> GraphResponse:
     with read_tx() as conn:
-        revision, version, upstream = _load_graph(conn)
+        revision, version, upstream = _load_graph(conn, environment_id)
         meta = conn.execute(
-            "SELECT committed_at FROM graph_meta WHERE id = 1"
+            "SELECT committed_at FROM graph_meta WHERE environment_id = ?",
+            (environment_id,),
         ).fetchone()
         services = [
             ServiceIn(name=name, dependencies=sorted(deps))
             for name, deps in sorted(upstream.items())
         ]
     return GraphResponse(
+        environment_id=environment_id,
+        environment_name=environment_name,
         revision=revision,
         version=version,
         committed_at=meta["committed_at"],
@@ -188,7 +219,7 @@ def get_graph() -> GraphResponse:
 # ---------------------------------------------------------------------------
 
 
-def classify_alerts() -> dict:
+def classify_alerts(environment_id: str) -> dict:
     """Compute actionable vs suppressed faults from one committed snapshot.
 
     A faulty service is *suppressed* only when there exists a dependency path
@@ -197,14 +228,22 @@ def classify_alerts() -> dict:
     paths, so a fault behind such a node stays actionable.
     """
     with read_tx() as conn:
-        revision, version, upstream = _load_graph(conn)
+        revision, version, upstream = _load_graph(conn, environment_id)
         down: set[str] = {
             r["service"]
-            for r in conn.execute("SELECT service FROM service_state WHERE status = 'down'")
+            for r in conn.execute(
+                "SELECT service FROM service_state "
+                "WHERE environment_id = ? AND status = 'down'",
+                (environment_id,),
+            )
         }
         seq_rows = {
             r["service"]: r["last_seq"]
-            for r in conn.execute("SELECT service, last_seq FROM service_state")
+            for r in conn.execute(
+                "SELECT service, last_seq FROM service_state "
+                "WHERE environment_id = ?",
+                (environment_id,),
+            )
         }
 
     down_here = {s for s in down if s in upstream}

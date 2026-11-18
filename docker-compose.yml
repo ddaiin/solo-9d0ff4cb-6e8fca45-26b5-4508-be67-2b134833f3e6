@@ -7,6 +7,9 @@ services:
       - "8000:8000"
     environment:
       ALERT_DB_PATH: /data/alerts.db
+      # Optional: require this value in X-Admin-Token to create environments.
+      # Leave unset for an open local/Swagger demo.
+      ALERT_ADMIN_TOKEN: ${ALERT_ADMIN_TOKEN:-}
     volumes:
       - alert-data:/data
     restart: unless-stopped

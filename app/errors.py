@@ -24,7 +24,28 @@ class UnknownService(Exception):
 
 
 class NoGraph(Exception):
-    """No dependency graph has been committed yet."""
+    """No dependency graph has been committed yet in this environment."""
 
     status_code = 409
     code = "no_graph"
+
+
+class InvalidCredentials(Exception):
+    """The supplied environment credential is unknown."""
+
+    status_code = 401
+    code = "invalid_credentials"
+
+
+class EnvironmentExists(Exception):
+    """An environment with the requested name already exists."""
+
+    status_code = 409
+    code = "environment_exists"
+
+
+class AdminAuthRequired(Exception):
+    """Environment creation is protected but the admin token is missing/wrong."""
+
+    status_code = 401
+    code = "admin_auth_required"
